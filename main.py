@@ -1,6 +1,7 @@
 import html
 import logging
 import traceback
+from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -11,8 +12,8 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from bot import database as db
 from bot.config import settings
-from bot.database import init_db
 from bot.handlers import (
     circle,
     dashboard,
@@ -96,6 +97,60 @@ async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAUL
         )
 
 
+async def check_upcoming_events_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Section 07: Mengirim pengingat otomatis 30 menit sebelum event dimulai ke MAIN_GROUP_ID."""
+    if db.POOL is None:
+        return
+
+    tz = ZoneInfo(settings.timezone)
+    async with db.POOL.acquire() as conn:
+        upcoming = await conn.fetch(
+            """
+            SELECT e.id, e.title, e.description, e.event_time
+            FROM events e
+            WHERE e.event_time > NOW()
+              AND e.event_time <= NOW() + INTERVAL '30 minutes'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM notifications n
+                  WHERE n.event_type = 'EVENT_REMINDER'
+                    AND n.payload = e.id::text
+              )
+            ORDER BY e.event_time ASC
+            """
+        )
+
+        for ev in upcoming:
+            local_time = ev["event_time"].astimezone(tz).strftime("%d %b %Y %H:%M")
+            desc_line = f"• Detail: {html.escape(ev['description'])}\n" if ev["description"] and ev["description"] != "-" else ""
+            reminder_text = (
+                f"<b>[{settings.circle_name} — EVENT REMINDER (30 MIN)]</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"• Agenda: <b>#{ev['id']} {html.escape(ev['title'])}</b>\n"
+                f"• Waktu Mulai: <code>{local_time} ({settings.timezone})</code>\n"
+                f"{desc_line}\n"
+                f"Konfirmasi kehadiran dengan ketik <code>/attendance {ev['id']}</code>"
+            )
+
+            try:
+                await context.bot.send_message(
+                    chat_id=settings.main_group_id,
+                    text=reminder_text,
+                    parse_mode="HTML",
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO notifications (event_type, recipient_id, payload)
+                    VALUES ('EVENT_REMINDER', $1, $2)
+                    """,
+                    settings.main_group_id,
+                    str(ev["id"]),
+                )
+                logger.info("Reminder event #%s terkirim ke MAIN_GROUP_ID.", ev["id"])
+            except Exception as exc:
+                logger.error("Gagal mengirim reminder event #%s: %s", ev["id"], exc)
+
+
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Menangkap seluruh runtime error tanpa mematikan proses worker di Railway."""
     logger.error("Unhandled exception pada update:", exc_info=context.error)
@@ -126,6 +181,14 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_startup(application) -> None:
     await init_db()
+    if application.job_queue is not None:
+        application.job_queue.run_repeating(
+            check_upcoming_events_job,
+            interval=60,
+            first=10,
+            name="event_30m_reminder",
+        )
+        logger.info("Scheduled Job 'event_30m_reminder' aktif (interval 60s).")
     logger.info("Sistem %s aktif. Seluruh 16 tabel PostgreSQL & 8 modul siap.", settings.circle_name)
 
 
