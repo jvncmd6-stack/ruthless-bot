@@ -1,7 +1,23 @@
+# Environment & Secrets
 .env
+.env.*
+!.env.example
+*.key
+*.pem
+*.session
+
+# Python
 __pycache__/
 *.py[cod]
+*$py.class
 venv/
 .venv/
-*.png
-!assets/*.png
+
+# Backups, Logs & Generated Assets
+*.sql
+*.bak
+*.log
+*.json
+!package.json
+temp/
+output/
