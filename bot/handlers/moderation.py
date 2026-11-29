@@ -1,6 +1,6 @@
 import html
 from datetime import datetime, timedelta, timezone
-from telegram import ChatPermissions, Update
+from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
@@ -69,7 +69,6 @@ async def warn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     remaining = max(0, settings.max_warnings - total_warns)
     extra_action = "Warning Issued"
 
-    # Eskalasi otomatis berdasarkan MAX_WARNINGS & DEFAULT_MUTE_MINUTES dari Railway Variables
     if total_warns == settings.max_warnings - 1 and settings.max_warnings > 1:
         until = datetime.now(timezone.utc) + timedelta(minutes=settings.default_mute_minutes)
         try:
@@ -192,16 +191,20 @@ async def mute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Otoritas tidak mencukupi untuk mute anggota tersebut.")
         return
 
-    # Cek apakah argumen durasi menit diberikan
     minutes = settings.default_mute_minutes
     for arg in context.args:
         if arg.isdigit() and int(arg) != target["telegram_id"]:
             minutes = max(1, int(arg))
             break
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
     await context.bot.restrict_chat_member(
-        chat_id=update.effective_chat.id,
+        chat_id=target_chat_id,
         user_id=target["telegram_id"],
         permissions=ChatPermissions(can_send_messages=False),
         until_date=until,
@@ -237,8 +240,13 @@ async def unmute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text("Tentukan anggota yang akan dibuka pembatasannya.")
         return
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     await context.bot.restrict_chat_member(
-        chat_id=update.effective_chat.id,
+        chat_id=target_chat_id,
         user_id=target["telegram_id"],
         permissions=ChatPermissions(
             can_send_messages=True,
@@ -281,9 +289,14 @@ async def kick_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Otoritas tidak mencukupi.")
         return
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     reason = _extract_reason(update, context.args, "Dikeluarkan oleh admin")
-    await context.bot.ban_chat_member(chat_id=update.effective_chat.id, user_id=target["telegram_id"])
-    await context.bot.unban_chat_member(chat_id=update.effective_chat.id, user_id=target["telegram_id"])
+    await context.bot.ban_chat_member(chat_id=target_chat_id, user_id=target["telegram_id"])
+    await context.bot.unban_chat_member(chat_id=target_chat_id, user_id=target["telegram_id"])
 
     async with db.POOL.acquire() as conn:
         await conn.execute(
@@ -321,8 +334,13 @@ async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Otoritas tidak mencukupi.")
         return
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     reason = _extract_reason(update, context.args, "Diblokir permanen")
-    await context.bot.ban_chat_member(chat_id=update.effective_chat.id, user_id=target["telegram_id"])
+    await context.bot.ban_chat_member(chat_id=target_chat_id, user_id=target["telegram_id"])
 
     async with db.POOL.acquire() as conn:
         await conn.execute(
@@ -354,8 +372,13 @@ async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Tentukan target anggota (ID / @username / Member ID).")
         return
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     await context.bot.unban_chat_member(
-        chat_id=update.effective_chat.id,
+        chat_id=target_chat_id,
         user_id=target["telegram_id"],
         only_if_banned=True,
     )
@@ -390,7 +413,6 @@ async def purge_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     end_id = update.message.message_id
     msg_ids = list(range(start_id, end_id + 1))
 
-    # Telegram delete_messages mendukung batch hingga 100 pesan per panggilan
     for i in range(0, len(msg_ids), 100):
         try:
             await context.bot.delete_messages(
@@ -430,8 +452,13 @@ async def lock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat or not update.effective_user:
         return
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     await context.bot.set_chat_permissions(
-        chat_id=update.effective_chat.id,
+        chat_id=target_chat_id,
         permissions=ChatPermissions(can_send_messages=False),
     )
     await log_moderation_action(context, update.effective_user, "GROUP_LOCKED")
@@ -443,8 +470,13 @@ async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not update.message or not update.effective_chat or not update.effective_user:
         return
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     await context.bot.set_chat_permissions(
-        chat_id=update.effective_chat.id,
+        chat_id=target_chat_id,
         permissions=ChatPermissions(
             can_send_messages=True,
             can_send_polls=True,
@@ -462,25 +494,38 @@ async def slowmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Format: <code>/slowmode [detik: 0, 10, 30, 60, 300, 900, 3600]</code>", parse_mode="HTML")
+        await update.message.reply_text(
+            "Format: <code>/slowmode [detik: 0, 10, 30, 60, 300, 900, 3600]</code>",
+            parse_mode="HTML",
+        )
         return
 
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
     delay = int(context.args[0])
-    await context.bot.set_chat_slow_mode_delay(chat_id=update.effective_chat.id, slow_mode_delay=delay)
+    await context.bot.set_chat_slow_mode_delay(chat_id=target_chat_id, slow_mode_delay=delay)
     await log_moderation_action(context, update.effective_user, "SLOWMODE", details=f"{delay} detik")
     await update.message.reply_text(f"Slowmode diatur ke <b>{delay} detik</b>.", parse_mode="HTML")
 
 
 @require_member
 async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Mengirim laporan ke LOG_GROUP_ID lengkap dengan tombol Inline Warn / Mute / Dismiss."""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
     if not update.message.reply_to_message or not update.message.reply_to_message.from_user:
-        await update.message.reply_text("Balas pesan yang melanggar aturan dengan <code>/report [alasan]</code>.", parse_mode="HTML")
+        await update.message.reply_text(
+            "Balas pesan yang melanggar aturan dengan <code>/report [alasan]</code>.",
+            parse_mode="HTML",
+        )
         return
 
     reported_user = update.message.reply_to_message.from_user
+    replied_snippet = (update.message.reply_to_message.text or update.message.reply_to_message.caption or "[Media/Non-Text]")[:180]
     reason = " ".join(context.args).strip() or "Laporan pelanggaran dari anggota"
 
     async with db.POOL.acquire() as conn:
@@ -495,14 +540,41 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             reason,
         )
 
-    await log_moderation_action(
-        context,
-        update.effective_user,
-        f"MEMBER_REPORT #{report_id}",
-        target_tg_id=reported_user.id,
-        details=reason,
+    # Tombol aksi langsung terhubung ke dashboard_callback (dash:rep_warn / rep_mute / rep_dismiss)
+    action_keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⚠ Warn Target", callback_data=f"dash:rep_warn:{report_id}"),
+                InlineKeyboardButton(f"🔇 Mute ({settings.default_mute_minutes}m)", callback_data=f"dash:rep_mute:{report_id}"),
+            ],
+            [
+                InlineKeyboardButton("✖ Dismiss Report", callback_data=f"dash:rep_dismiss:{report_id}"),
+            ],
+        ]
     )
-    await update.message.reply_text(f"Laporan <b>#{report_id}</b> telah diteruskan ke tim moderasi.", parse_mode="HTML")
+
+    try:
+        await context.bot.send_message(
+            chat_id=settings.log_group_id,
+            text=(
+                f"<b>[{settings.circle_name} — PRIORITY MEMBER REPORT #{report_id}]</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"• Pelapor: {update.effective_user.mention_html()} (<code>{update.effective_user.id}</code>)\n"
+                f"• Terlapor: {reported_user.mention_html()} (<code>{reported_user.id}</code>)\n"
+                f"• Alasan: <b>{html.escape(reason)}</b>\n"
+                f"• Cuplikan Pesan: <i>\"{html.escape(replied_snippet)}\"</i>\n\n"
+                "Pilih tindakan eksekusi cepat di bawah ini:"
+            ),
+            reply_markup=action_keyboard,
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await update.message.reply_text(
+        f"Laporan <b>#{report_id}</b> telah diteruskan ke panel moderasi.",
+        parse_mode="HTML",
+    )
 
 
 @require_role("Moderator")
