@@ -3,6 +3,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
+from bot.utils.card_generator import generate_member_card
 from bot.utils.permissions import (
     get_member_record,
     log_moderation_action,
@@ -15,6 +16,25 @@ async def _generate_next_member_code(conn) -> str:
     last_id = await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM users")
     next_num = int(last_id) + 1
     return f"{settings.member_id_prefix}-{next_num:04d}"
+
+
+async def _format_profile_card(record: dict, warning_count: int) -> str:
+    username_str = f"@{record['username']}" if record["username"] else "-"
+    bio_str = html.escape(record["bio"]) if record["bio"] else "Belum diatur."
+    join_str = record["joined_at"].strftime("%d %b %Y")
+    return (
+        f"<b>[{settings.circle_name} — MEMBER DOSSIER]</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Member ID: <code>{record['member_code']}</code>\n"
+        f"• Display Name: <b>{html.escape(record['display_name'])}</b>\n"
+        f"• Username: {username_str}\n"
+        f"• Role: <b>{html.escape(record['role_name'])}</b>\n"
+        f"• Status: <b>{record['status']}</b>\n"
+        f"• Join Date: {join_str}\n"
+        f"• Activity: {record['message_count']} pesan\n"
+        f"• Active Warnings: {warning_count}/{settings.max_warnings}\n"
+        f"• Bio: <i>{bio_str}</i>"
+    )
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -52,7 +72,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/start — Menu utama sistem\n"
         "/help — Daftar seluruh command\n"
         "/register [nama] — Registrasi anggota baru\n"
-        "/profile — Lihat profil pribadi\n"
+        "/profile — Profil & kartu identitas digital\n"
+        "/card [user/ID/kode] — Cetak kartu identitas\n"
         "/member — Daftar anggota aktif\n"
         "/whois [user/ID/kode] — Detail anggota\n"
         "/setname [nama] — Ubah nama panggilan\n"
@@ -60,18 +81,21 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/id — Lihat Telegram ID\n"
         "/check — Cek status keanggotaan\n"
         "/leave — Keluar dari circle\n\n"
-        "<b>02. MODERATION & SECURITY</b>\n"
-        "/warn — Beri peringatan\n"
-        "/warnings — Riwayat warning\n"
-        "/unwarn — Hapus warning terakhir\n"
-        "/mute | /unmute — Batasi / buka akses chat\n"
-        "/kick | /ban | /unban — Kontrol akses grup\n"
-        "/purge — Hapus pesan beruntun\n"
-        "/pin — Sematkan pesan\n"
-        "/lock | /unlock — Kunci / buka grup\n"
-        "/slowmode [detik] — Atur jeda pesan\n"
-        "/report [alasan] — Laporkan pelanggaran\n"
-        "/logs — Riwayat moderasi terbaru"
+        "<b>02. ADMIN &amp; MODERATION</b>\n"
+        "/warn | /warnings | /unwarn\n"
+        "/mute | /unmute | /kick | /ban | /unban\n"
+        "/purge | /pin | /lock | /unlock | /slowmode\n"
+        "/report | /logs\n\n"
+        "<b>03. FORBIDDEN WORDS FILTER</b>\n"
+        "/filter | /filterstatus | /badwords\n"
+        "/addword | /delword | /wordlist\n"
+        "/filterlevel | /filteraction | /filterexempt\n"
+        "/filterlogs | /resetfilter\n\n"
+        "<b>04. CIRCLE MANAGEMENT</b>\n"
+        "/rules | /announcement | /broadcast\n"
+        "/event | /events | /attendance\n"
+        "/inactive | /activity | /staff\n"
+        "/suggest | /complaint"
     )
     await update.message.reply_text(text, parse_mode="HTML")
 
@@ -121,6 +145,7 @@ async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 user_id,
             )
 
+    new_record = await get_member_record(tg_user.id)
     await log_moderation_action(
         context,
         tg_user,
@@ -129,33 +154,18 @@ async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         details=f"ID: {member_code} | Name: {display_name}",
     )
 
-    await update.message.reply_text(
+    caption = (
         f"<b>[{settings.circle_name} — REGISTRATION COMPLETE]</b>\n"
         f"Member ID: <code>{member_code}</code>\n"
         f"Display Name: <b>{html.escape(display_name)}</b>\n"
         f"Role: <b>{role_name}</b>\n"
-        f"Status: <b>Active</b>",
-        parse_mode="HTML",
+        f"Status: <b>Active</b>"
     )
-
-
-async def _format_profile_card(record, warning_count: int) -> str:
-    username_str = f"@{record['username']}" if record["username"] else "-"
-    bio_str = html.escape(record["bio"]) if record["bio"] else "Belum diatur."
-    join_str = record["joined_at"].strftime("%d %b %Y")
-    return (
-        f"<b>[{settings.circle_name} — MEMBER DOSSIER]</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Member ID: <code>{record['member_code']}</code>\n"
-        f"• Display Name: <b>{html.escape(record['display_name'])}</b>\n"
-        f"• Username: {username_str}\n"
-        f"• Role: <b>{html.escape(record['role_name'])}</b>\n"
-        f"• Status: <b>{record['status']}</b>\n"
-        f"• Join Date: {join_str}\n"
-        f"• Activity: {record['message_count']} pesan\n"
-        f"• Active Warnings: {warning_count}/{settings.max_warnings}\n"
-        f"• Bio: <i>{bio_str}</i>"
-    )
+    if new_record:
+        card_image = generate_member_card(dict(new_record))
+        await update.message.reply_photo(photo=card_image, caption=caption, parse_mode="HTML")
+    else:
+        await update.message.reply_text(caption, parse_mode="HTML")
 
 
 @require_member
@@ -170,8 +180,26 @@ async def profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             member["id"],
         )
 
-    card = await _format_profile_card(member, int(warn_count or 0))
-    await update.message.reply_text(card, parse_mode="HTML")
+    caption = await _format_profile_card(member, int(warn_count or 0))
+    card_image = generate_member_card(member)
+    await update.message.reply_photo(photo=card_image, caption=caption, parse_mode="HTML")
+
+
+@require_member
+async def card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+
+    target = await resolve_target_member(update, context.args) or context.user_data["member"]
+    card_image = generate_member_card(dict(target))
+    await update.message.reply_photo(
+        photo=card_image,
+        caption=(
+            f"<b>[{settings.circle_name} — DIGITAL IDENTITY]</b>\n"
+            f"ID: <code>{target['member_code']}</code> | Role: <b>{html.escape(target['role_name'])}</b>"
+        ),
+        parse_mode="HTML",
+    )
 
 
 @require_member
@@ -194,7 +222,7 @@ async def whois_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             target["id"],
         )
 
-    card = await _format_profile_card(target, int(warn_count or 0))
+    card = await _format_profile_card(dict(target), int(warn_count or 0))
     await update.message.reply_text(card, parse_mode="HTML")
 
 
@@ -237,7 +265,10 @@ async def setname_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     new_name = " ".join(context.args).strip()
     if not new_name or len(new_name) > 64:
-        await update.message.reply_text("Format: <code>/setname [Nama Baru Maks 64 Karakter]</code>", parse_mode="HTML")
+        await update.message.reply_text(
+            "Format: <code>/setname [Nama Baru Maks 64 Karakter]</code>",
+            parse_mode="HTML",
+        )
         return
 
     async with db.POOL.acquire() as conn:
@@ -261,7 +292,10 @@ async def setbio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     new_bio = " ".join(context.args).strip()
     if not new_bio or len(new_bio) > 250:
-        await update.message.reply_text("Format: <code>/setbio [Bio Baru Maks 250 Karakter]</code>", parse_mode="HTML")
+        await update.message.reply_text(
+            "Format: <code>/setbio [Bio Baru Maks 250 Karakter]</code>",
+            parse_mode="HTML",
+        )
         return
 
     async with db.POOL.acquire() as conn:
@@ -296,7 +330,10 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     record = await get_member_record(update.effective_user.id)
     if not record:
-        await update.message.reply_text("Status: <b>Unregistered</b>. Ketik /register untuk mendaftar.", parse_mode="HTML")
+        await update.message.reply_text(
+            "Status: <b>Unregistered</b>. Ketik /register untuk mendaftar.",
+            parse_mode="HTML",
+        )
         return
 
     await update.message.reply_text(
