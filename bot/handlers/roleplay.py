@@ -1,11 +1,14 @@
 import html
+import io
 import json
 import random
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
-from bot.utils.permissions import require_member, resolve_target_member
+from bot.utils.permissions import get_member_record, require_member, resolve_target_member
 
 _RP_STARTERS = [
     "Hujan deras mengguyur distrik pelabuhan saat pintu ruang rapat rahasia diketuk tiga kali tepat pukul 02.00 dini hari.",
@@ -14,6 +17,10 @@ _RP_STARTERS = [
     "Di lantai teratas gedung tua kota, dua pihak yang lama berseteru akhirnya duduk di meja yang sama tanpa pengawal.",
     "Pesan terenkripsi masuk ke ponselmu: 'Jangan percaya siapa pun di ruangan ini sampai fajar tiba.'",
 ]
+
+# Buffer perekam sesi RP aktif per chat_id:
+# chat_id -> {"title": str, "started_by": str, "started_at": datetime, "entries": list[str]}
+_ACTIVE_RP_SESSIONS: dict[int, dict] = {}
 
 
 @require_member
@@ -105,7 +112,6 @@ async def mycharacter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 @require_member
 async def claim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Mengklaim face claim secara eksklusif agar tidak dipakai ganda."""
     if not update.message or db.POOL is None:
         return
 
@@ -209,7 +215,6 @@ async def claims_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 @require_member
 async def plot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Mengumumkan pencarian partner plot RP di grup utama."""
     if not update.message:
         return
 
@@ -236,7 +241,6 @@ async def plot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @require_member
 async def looking_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menandai anggota sedang terbuka untuk interaksi RP."""
     if not update.message:
         return
 
@@ -267,7 +271,6 @@ async def starter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 @require_member
 async def scene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /scene Lokasi & Waktu | Narasi pembuka scene"""
     if not update.message:
         return
 
@@ -294,7 +297,6 @@ async def scene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @require_member
 async def relationship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /relationship Nama Target Karakter | Status Relasi (misal: Rival / Partner / Mentor)"""
     if not update.message or db.POOL is None:
         return
 
@@ -333,8 +335,131 @@ async def relationship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 @require_member
+async def startscene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Memulai perekaman log percakapan RP pada chat saat ini untuk diekspor via /endscene."""
+    if not update.message or not update.effective_chat:
+        return
+
+    chat_id = update.effective_chat.id
+    if chat_id in _ACTIVE_RP_SESSIONS:
+        cur = _ACTIVE_RP_SESSIONS[chat_id]
+        await update.message.reply_text(
+            f"Sesi perekaman <b>{html.escape(cur['title'])}</b> masih berjalan ({len(cur['entries'])} baris). "
+            "Gunakan <code>/endscene</code> untuk mengakhiri dan mengekspor.",
+            parse_mode="HTML",
+        )
+        return
+
+    title = " ".join(context.args).strip() or "Untitled RP Session"
+    member = context.user_data["member"]
+    now_local = datetime.now(ZoneInfo(settings.timezone))
+
+    _ACTIVE_RP_SESSIONS[chat_id] = {
+        "title": title,
+        "started_by": f"{member['member_code']} ({member['display_name']})",
+        "started_at": now_local,
+        "entries": [],
+    }
+
+    await update.message.reply_text(
+        f"<b>[{settings.circle_name} — RP SCENE RECORDER STARTED]</b>\n"
+        f"• Judul Scene: <b>{html.escape(title)}</b>\n"
+        f"• Initiator: <code>{member['member_code']}</code>\n"
+        f"• Mulai: <code>{now_local.strftime('%d %b %Y %H:%M')} ({settings.timezone})</code>\n\n"
+        "Seluruh balasan non-command akan direkam. Ketik <code>/endscene</code> untuk ekspor transkrip <code>.txt</code>.",
+        parse_mode="HTML",
+    )
+
+
+async def record_rp_scene_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Watcher pasif (group=2) yang merekam pesan apabila sesi /startscene aktif di chat tersebut."""
+    if not update.message or not update.effective_chat or not update.effective_user:
+        return
+    if update.effective_user.is_bot:
+        return
+
+    chat_id = update.effective_chat.id
+    session = _ACTIVE_RP_SESSIONS.get(chat_id)
+    if not session:
+        return
+
+    raw_text = (update.message.text or update.message.caption or "").strip()
+    if not raw_text:
+        return
+
+    now_local = datetime.now(ZoneInfo(settings.timezone)).strftime("%H:%M:%S")
+    rec = await get_member_record(update.effective_user.id)
+
+    speaker_label = update.effective_user.full_name
+    if rec and db.POOL is not None:
+        async with db.POOL.acquire() as conn:
+            char_name = await conn.fetchval("SELECT char_name FROM characters WHERE user_id = $1", rec["id"])
+        if char_name:
+            speaker_label = f"{char_name} [{rec['member_code']}]"
+        else:
+            speaker_label = f"{rec['display_name']} [{rec['member_code']}]"
+
+    session["entries"].append(f"[{now_local}] {speaker_label}:\n{raw_text}\n")
+
+
+@require_member
+async def endscene_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Menghentikan sesi perekaman RP, menyimpan ringkasan ke arsip DB, dan mengirim file .txt."""
+    if not update.message or not update.effective_chat:
+        return
+
+    chat_id = update.effective_chat.id
+    session = _ACTIVE_RP_SESSIONS.pop(chat_id, None)
+    if not session:
+        await update.message.reply_text("Tidak ada sesi perekaman scene yang sedang aktif di chat ini.")
+        return
+
+    member = context.user_data["member"]
+    ended_at = datetime.now(ZoneInfo(settings.timezone))
+    entries = session["entries"]
+
+    header = (
+        f"====================================================\n"
+        f"{settings.circle_name.upper()} — ROLEPLAY SCENE TRANSCRIPT\n"
+        f"====================================================\n"
+        f"Title      : {session['title']}\n"
+        f"Started By : {session['started_by']}\n"
+        f"Start Time : {session['started_at'].strftime('%Y-%m-%d %H:%M:%S')} ({settings.timezone})\n"
+        f"End Time   : {ended_at.strftime('%Y-%m-%d %H:%M:%S')} ({settings.timezone})\n"
+        f"Total Turns: {len(entries)}\n"
+        f"====================================================\n\n"
+    )
+    body = "\n".join(entries) if entries else "(Tidak ada dialog yang terekam selama sesi ini.)\n"
+    full_transcript = header + body
+
+    if db.POOL is not None:
+        async with db.POOL.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO notifications (event_type, recipient_id, payload)
+                VALUES ('RP_SCENE_TRANSCRIPT', $1, $2)
+                """,
+                member["id"],
+                f"{session['title']} ({len(entries)} turns)",
+            )
+
+    safe_slug = "".join(c if c.isalnum() else "_" for c in session["title"].lower())[:32].strip("_") or "scene"
+    buf = io.BytesIO(full_transcript.encode("utf-8"))
+    buf.name = f"{settings.circle_name.lower()}_{safe_slug}_{ended_at.strftime('%Y%m%d_%H%M')}.txt"
+
+    await update.message.reply_document(
+        document=buf,
+        caption=(
+            f"<b>[{settings.circle_name} — RP SCENE EXPORTED]</b>\n"
+            f"• Judul: <b>{html.escape(session['title'])}</b>\n"
+            f"• Total Giliran: <b>{len(entries)}</b> pesan"
+        ),
+        parse_mode="HTML",
+    )
+
+
+@require_member
 async def archive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menyimpan kutipan scene atau plot penting ke arsip sistem (reply pesan atau ketik teks)."""
     if not update.message or db.POOL is None:
         return
 
