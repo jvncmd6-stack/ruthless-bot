@@ -8,6 +8,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
+from bot.handlers.dashboard import DYNAMIC_CONFIG_DEFAULTS, set_dynamic_setting
 from bot.utils.permissions import (
     ROLE_LEVELS,
     log_moderation_action,
@@ -31,7 +32,6 @@ def _format_uptime() -> str:
 
 @require_member
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/status — Mengecek kesehatan bot dan koneksi PostgreSQL."""
     if not update.message:
         return
 
@@ -61,12 +61,16 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 @require_member
 async def serverinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/serverinfo — Menampilkan informasi grup Telegram & statistik circle."""
     if not update.message or not update.effective_chat or db.POOL is None:
         return
 
-    chat = update.effective_chat
-    tg_member_count = await context.bot.get_chat_member_count(chat.id)
+    target_chat_id = (
+        settings.main_group_id
+        if update.effective_chat.type == "private"
+        else update.effective_chat.id
+    )
+    chat_obj = await context.bot.get_chat(target_chat_id)
+    tg_member_count = await context.bot.get_chat_member_count(target_chat_id)
 
     async with db.POOL.acquire() as conn:
         reg_count = await conn.fetchval("SELECT COUNT(*) FROM users")
@@ -75,8 +79,8 @@ async def serverinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text(
         f"<b>[{settings.circle_name} — GROUP &amp; CIRCLE INFO]</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Chat Title: <b>{html.escape(chat.title or settings.circle_name)}</b>\n"
-        f"• Chat ID: <code>{chat.id}</code>\n"
+        f"• Chat Title: <b>{html.escape(chat_obj.title or settings.circle_name)}</b>\n"
+        f"• Chat ID: <code>{target_chat_id}</code>\n"
         f"• Telegram Members: <b>{tg_member_count}</b>\n"
         f"• Registered IDs: <b>{reg_count}</b> ({active_count} Active)",
         parse_mode="HTML",
@@ -85,7 +89,6 @@ async def serverinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 @require_member
 async def botinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/botinfo — Informasi identitas sistem bot tanpa membocorkan kredensial."""
     if not update.message:
         return
 
@@ -105,7 +108,6 @@ async def botinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 @require_member
 async def time_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/time — Menampilkan waktu operasional sesuai TIMEZONE dari Railway Variables."""
     if not update.message:
         return
 
@@ -120,7 +122,6 @@ async def time_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @require_role("Head Administrator")
 async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/backup — Mengekspor snapshot JSON seluruh data inti database ke chat admin."""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -169,35 +170,88 @@ async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 @require_role("Administrator")
 async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/settings — Menampilkan seluruh konfigurasi aktif dari Railway Variables & bot_settings."""
+    """Menampilkan seluruh konfigurasi Railway ENV dan pengaturan dinamis yang bisa diubah di PC bot."""
     if not update.message or db.POOL is None:
         return
 
     async with db.POOL.acquire() as conn:
-        db_cfg = await conn.fetch("SELECT key, value FROM bot_settings ORDER BY key ASC")
+        rows = await conn.fetch("SELECT key, value FROM bot_settings")
+        db_map = {r["key"]: r["value"] for r in rows}
 
-    db_lines = [f"• <code>{r['key']}</code>: <b>{html.escape(r['value'])}</b>" for r in db_cfg] or [
-        "• Default runtime aktif."
-    ]
+    merged = {**DYNAMIC_CONFIG_DEFAULTS, **db_map}
+    dyn_lines = [f"• <code>{k}</code>: <b>{html.escape(v)}</b>" for k, v in sorted(merged.items())]
 
     await update.message.reply_text(
-        f"<b>[{settings.circle_name} — ACTIVE CONFIGURATION]</b>\n"
+        f"<b>[{settings.circle_name} — MASTER CONFIGURATION]</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<b>Environment Variables (Railway):</b>\n"
+        f"<b>Railway Environment Variables:</b>\n"
         f"• Circle Name: <b>{html.escape(settings.circle_name)}</b>\n"
         f"• Prefix ID: <code>{settings.member_id_prefix}</code>\n"
         f"• Timezone: <code>{settings.timezone}</code>\n"
         f"• Max Warnings: <b>{settings.max_warnings}</b>\n"
         f"• Default Mute: <b>{settings.default_mute_minutes} menit</b>\n"
         f"• Anti-Flood: <b>{settings.anti_flood_limit} msg / {settings.anti_flood_window_sec}s</b>\n\n"
-        f"<b>Dynamic Database Settings:</b>\n" + "\n".join(db_lines),
+        f"<b>Dynamic PC Settings (Ubah via /setconfig atau /dashboard):</b>\n"
+        + "\n".join(dyn_lines),
+        parse_mode="HTML",
+    )
+
+
+@require_role("Administrator")
+async def setconfig_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/setconfig <key> <value> — Mengubah pengaturan sistem secara langsung lewat PC bot."""
+    if not update.message or not update.effective_user or db.POOL is None:
+        return
+
+    if len(context.args) < 2:
+        valid_keys = "\n".join([f"• <code>{k}</code> (default: {v})" for k, v in DYNAMIC_CONFIG_DEFAULTS.items()])
+        await update.message.reply_text(
+            f"<b>Format:</b> <code>/setconfig [key] [value]</code>\n\n"
+            f"<b>Daftar Key Tersedia:</b>\n{valid_keys}\n• <code>circle_rules</code> (teks peraturan)",
+            parse_mode="HTML",
+        )
+        return
+
+    key = context.args[0].strip().lower()
+    value = " ".join(context.args[1:]).strip()
+
+    allowed_keys = set(DYNAMIC_CONFIG_DEFAULTS.keys()) | {"circle_rules"}
+    if key not in allowed_keys:
+        await update.message.reply_text(f"Key <code>{html.escape(key)}</code> tidak dikenali. Ketik <code>/setconfig</code> untuk daftar key.", parse_mode="HTML")
+        return
+
+    # Validasi tipe nilai per key
+    if key in ("filter_enabled", "filter_auto_delete", "filter_notify_admin", "anti_link", "verification_gate", "auto_daily", "auto_backup"):
+        value = value.lower()
+        if value not in ("on", "off"):
+            await update.message.reply_text(f"Nilai untuk <code>{key}</code> harus <code>on</code> atau <code>off</code>.", parse_mode="HTML")
+            return
+    elif key == "filter_min_level":
+        if value not in ("1", "2", "3", "4"):
+            await update.message.reply_text("Nilai <code>filter_min_level</code> harus <code>1</code>, <code>2</code>, <code>3</code>, atau <code>4</code>.", parse_mode="HTML")
+            return
+    elif key == "inactive_days_limit":
+        if not value.isdigit() or int(value) < 1:
+            await update.message.reply_text("Nilai <code>inactive_days_limit</code> harus angka hari minimal 1.", parse_mode="HTML")
+            return
+
+    async with db.POOL.acquire() as conn:
+        await set_dynamic_setting(conn, key, value)
+
+    await log_moderation_action(
+        context,
+        update.effective_user,
+        "PC_SETCONFIG",
+        details=f"{key} -> {value[:80]}",
+    )
+    await update.message.reply_text(
+        f"Konfigurasi <code>{key}</code> berhasil diperbarui menjadi <b>{html.escape(value)}</b>.",
         parse_mode="HTML",
     )
 
 
 @require_role("Head Administrator")
 async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/setrole <user/ID/kode> <Nama Role> — Mengubah jabatan anggota sesuai hierarki."""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -216,7 +270,6 @@ async def setrole_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     role_args = context.args if update.message.reply_to_message else context.args[1:]
     requested_role = " ".join(role_args).strip()
 
-    # Cocokkan nama role secara case-insensitive
     matched_role = next(
         (r_name for r_name in ROLE_LEVELS if r_name.lower() == requested_role.lower()),
         None,
