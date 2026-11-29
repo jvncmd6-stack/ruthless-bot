@@ -1,8 +1,12 @@
 import html
+import io
+import json
 import logging
+import random
 import traceback
+from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
-from telegram import Update
+from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -24,6 +28,8 @@ from bot.handlers import (
     social,
     utility,
 )
+from bot.handlers.dashboard import get_dynamic_setting
+from bot.utils.permissions import get_member_record
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -49,7 +55,7 @@ async def enforce_allowed_groups(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Section 07: Notifikasi otomatis saat anggota bergabung atau meninggalkan grup utama."""
+    """Section 07 + Verification Gate: Mengunci anggota baru hingga menekan tombol verifikasi."""
     cmu = update.chat_member
     if not cmu or not update.effective_chat:
         return
@@ -66,20 +72,62 @@ async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAUL
 
     # Anggota baru bergabung
     if old_status in ("left", "kicked") and new_status in ("member", "administrator"):
-        await context.bot.send_message(
-            chat_id=settings.main_group_id,
-            text=(
-                f"<b>[{settings.circle_name} — NEW ARRIVAL]</b>\n"
-                f"Selamat datang, {target_user.mention_html()}.\n"
-                "Ketik <code>/register</code> untuk mengaktifkan identitas dan kartu anggota."
-            ),
-            parse_mode="HTML",
-        )
+        gate_enabled = True
+        if db.POOL is not None:
+            async with db.POOL.acquire() as conn:
+                gate_enabled = (await get_dynamic_setting(conn, "verification_gate")) == "on"
+
+        existing_member = await get_member_record(target_user.id)
+
+        # Jika Verification Gate aktif dan user belum terdaftar, batasi pesan hingga klik tombol verifikasi
+        if gate_enabled and not existing_member and target_user.id != settings.owner_id:
+            try:
+                await context.bot.restrict_chat_member(
+                    chat_id=settings.main_group_id,
+                    user_id=target_user.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                )
+            except Exception:
+                pass
+
+            verify_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✔ Verify Identity & Unlock Access",
+                            callback_data=f"vgate:verify:{target_user.id}",
+                        )
+                    ]
+                ]
+            )
+            await context.bot.send_message(
+                chat_id=settings.main_group_id,
+                text=(
+                    f"<b>[{settings.circle_name} — SECURITY VERIFICATION GATE]</b>\n"
+                    f"Selamat datang, {target_user.mention_html()}.\n"
+                    "Akses kirim pesan dikunci sementara untuk mencegah akun bot/spam.\n\n"
+                    "Tekan tombol di bawah ini untuk membuka akses dan ketik <code>/register</code>."
+                ),
+                reply_markup=verify_kb,
+                parse_mode="HTML",
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=settings.main_group_id,
+                text=(
+                    f"<b>[{settings.circle_name} — NEW ARRIVAL]</b>\n"
+                    f"Selamat datang, {target_user.mention_html()}.\n"
+                    "Ketik <code>/register</code> untuk mengaktifkan identitas dan kartu anggota."
+                ),
+                parse_mode="HTML",
+            )
+
         await context.bot.send_message(
             chat_id=settings.log_group_id,
             text=(
                 f"<b>[{settings.circle_name} — JOIN LOG]</b>\n"
-                f"User: {target_user.mention_html()} (<code>{target_user.id}</code>)"
+                f"User: {target_user.mention_html()} (<code>{target_user.id}</code>)\n"
+                f"Gate Active: <b>{'YES' if gate_enabled else 'NO'}</b>"
             ),
             parse_mode="HTML",
         )
@@ -97,8 +145,51 @@ async def track_chat_member_updates(update: Update, context: ContextTypes.DEFAUL
         )
 
 
-async def check_upcoming_events_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Section 07: Mengirim pengingat otomatis 30 menit sebelum event dimulai ke MAIN_GROUP_ID."""
+async def verification_gate_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Membuka pembatasan chat ketika anggota baru menekan tombol verifikasi miliknya."""
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+
+    parts = query.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        return
+
+    allowed_user_id = int(parts[2])
+    if query.from_user.id != allowed_user_id:
+        await query.answer("Tombol verifikasi ini hanya untuk anggota yang bersangkutan.", show_alert=True)
+        return
+
+    await query.answer("Verifikasi berhasil! Silakan ketik /register.")
+    try:
+        await context.bot.restrict_chat_member(
+            chat_id=settings.main_group_id,
+            user_id=allowed_user_id,
+            permissions=ChatPermissions(
+                can_send_messages=True,
+                can_send_polls=True,
+                can_send_other_messages=True,
+                can_add_web_page_previews=True,
+            ),
+        )
+    except Exception:
+        pass
+
+    await query.edit_message_text(
+        f"<b>[{settings.circle_name} — IDENTITY VERIFIED]</b>\n"
+        f"{query.from_user.mention_html()} telah lolos pemeriksaan awal.\n"
+        "Langkah berikutnya: ketik <code>/register [Nama Panggilan]</code> untuk mencetak Digital Member Card.",
+        parse_mode="HTML",
+    )
+
+
+# ==============================================================================
+# SCHEDULED JOBS (JOBQUEUE)
+# ==============================================================================
+
+
+async def job_event_reminder_30m(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Mengirim pengingat otomatis 30 menit sebelum event dimulai ke MAIN_GROUP_ID."""
     if db.POOL is None:
         return
 
@@ -122,7 +213,11 @@ async def check_upcoming_events_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
         for ev in upcoming:
             local_time = ev["event_time"].astimezone(tz).strftime("%d %b %Y %H:%M")
-            desc_line = f"• Detail: {html.escape(ev['description'])}\n" if ev["description"] and ev["description"] != "-" else ""
+            desc_line = (
+                f"• Detail: {html.escape(ev['description'])}\n"
+                if ev["description"] and ev["description"] != "-"
+                else ""
+            )
             reminder_text = (
                 f"<b>[{settings.circle_name} — EVENT REMINDER (30 MIN)]</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -131,7 +226,6 @@ async def check_upcoming_events_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"{desc_line}\n"
                 f"Konfirmasi kehadiran dengan ketik <code>/attendance {ev['id']}</code>"
             )
-
             try:
                 await context.bot.send_message(
                     chat_id=settings.main_group_id,
@@ -146,15 +240,129 @@ async def check_upcoming_events_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     settings.main_group_id,
                     str(ev["id"]),
                 )
-                logger.info("Reminder event #%s terkirim ke MAIN_GROUP_ID.", ev["id"])
             except Exception as exc:
                 logger.error("Gagal mengirim reminder event #%s: %s", ev["id"], exc)
 
 
-async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Menangkap seluruh runtime error tanpa mematikan proses worker di Railway."""
-    logger.error("Unhandled exception pada update:", exc_info=context.error)
+async def job_daily_briefing(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Mengirim Daily Prompt & Quote otomatis pukul 08:00 sesuai TIMEZONE (jika auto_daily = on)."""
+    if db.POOL is None:
+        return
 
+    async with db.POOL.acquire() as conn:
+        enabled = (await get_dynamic_setting(conn, "auto_daily")) == "on"
+        if not enabled:
+            return
+
+    tz = ZoneInfo(settings.timezone)
+    day_index = datetime.now(tz).timetuple().tm_yday
+    prompt_text = social._DAILY_PROMPTS[day_index % len(social._DAILY_PROMPTS)]
+    quote_text = random.choice(social._QUOTES)
+
+    try:
+        await context.bot.send_message(
+            chat_id=settings.main_group_id,
+            text=(
+                f"<b>[{settings.circle_name} — MORNING BRIEFING]</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<i>{html.escape(quote_text)}</i>\n\n"
+                f"<b>Daily Prompt:</b>\n{html.escape(prompt_text)}"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        logger.error("Gagal mengirim Daily Briefing otomatis: %s", exc)
+
+
+async def job_weekly_maintenance_and_backup(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Job mingguan (Minggu pukul 00:00):
+    1. Menandai anggota non-staff dengan 0 pesan & umur akun >= inactive_days_limit menjadi Inactive.
+    2. Mengirim snapshot JSON backup database ke LOG_GROUP_ID jika auto_backup = on.
+    """
+    if db.POOL is None:
+        return
+
+    async with db.POOL.acquire() as conn:
+        days_limit = int(await get_dynamic_setting(conn, "inactive_days_limit") or "14")
+        auto_backup = (await get_dynamic_setting(conn, "auto_backup")) == "on"
+
+        # 1. Auto-Inactive Tracker
+        updated_rows = await conn.fetch(
+            """
+            UPDATE memberships m
+            SET status = 'Inactive', updated_at = NOW()
+            FROM users u
+            JOIN roles r ON u.role_id = r.id
+            WHERE m.user_id = u.id
+              AND m.status = 'Active'
+              AND r.hierarchy_level = 6
+              AND u.message_count = 0
+              AND u.joined_at <= NOW() - ($1 || ' days')::INTERVAL
+            RETURNING u.member_code, u.display_name
+            """,
+            str(days_limit),
+        )
+
+        if updated_rows:
+            inact_list = "\n".join(
+                [f"• <code>{r['member_code']}</code> — {html.escape(r['display_name'])}" for r in updated_rows]
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=settings.log_group_id,
+                    text=(
+                        f"<b>[{settings.circle_name} — AUTO-INACTIVE AUDIT]</b>\n"
+                        f"Anggota tanpa aktivitas selama &gt;= {days_limit} hari ditandai <b>Inactive</b>:\n\n"
+                        f"{inact_list}"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        # 2. Scheduled Auto-Backup
+        if auto_backup:
+            tables = [
+                "roles",
+                "users",
+                "memberships",
+                "warnings",
+                "filter_categories",
+                "forbidden_words",
+                "filter_exemptions",
+                "events",
+                "characters",
+                "faceclaims",
+                "announcements",
+                "bot_settings",
+            ]
+            snapshot: dict[str, list[dict]] = {}
+            for tbl in tables:
+                rows = await conn.fetch(f"SELECT * FROM {tbl} ORDER BY 1 ASC")
+                snapshot[tbl] = [dict(r) for r in rows]
+
+            raw_json = json.dumps(snapshot, indent=2, default=str, ensure_ascii=False)
+            buf = io.BytesIO(raw_json.encode("utf-8"))
+            ts_label = datetime.now(ZoneInfo(settings.timezone)).strftime("%Y%m%d_%H%M")
+            buf.name = f"{settings.circle_name.lower()}_auto_backup_{ts_label}.json"
+
+            try:
+                await context.bot.send_document(
+                    chat_id=settings.log_group_id,
+                    document=buf,
+                    caption=(
+                        f"<b>[{settings.circle_name} — WEEKLY AUTO-BACKUP]</b>\n"
+                        f"Timestamp: <code>{ts_label} ({settings.timezone})</code>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception as exc:
+                logger.error("Gagal mengirim auto-backup mingguan: %s", exc)
+
+
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled exception pada update:", exc_info=context.error)
     tb_lines = traceback.format_exception(None, context.error, context.error.__traceback__)
     short_tb = html.escape("".join(tb_lines[-3:])[:800])
 
@@ -181,14 +389,31 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_startup(application) -> None:
     await init_db()
+    tz = ZoneInfo(settings.timezone)
+
     if application.job_queue is not None:
+        # 1. Event Reminder setiap 60 detik
         application.job_queue.run_repeating(
-            check_upcoming_events_job,
+            job_event_reminder_30m,
             interval=60,
             first=10,
             name="event_30m_reminder",
         )
-        logger.info("Scheduled Job 'event_30m_reminder' aktif (interval 60s).")
+        # 2. Morning Briefing setiap pukul 08:00 waktu lokal
+        application.job_queue.run_daily(
+            job_daily_briefing,
+            time=dt_time(hour=8, minute=0, tzinfo=tz),
+            name="daily_morning_briefing",
+        )
+        # 3. Weekly Auto-Inactive & Auto-Backup setiap Minggu pukul 00:00 (days=(0,) = Sunday di PTB)
+        application.job_queue.run_daily(
+            job_weekly_maintenance_and_backup,
+            time=dt_time(hour=0, minute=0, tzinfo=tz),
+            days=(0,),
+            name="weekly_maintenance_backup",
+        )
+        logger.info("Seluruh Scheduled Jobs aktif (Timezone: %s).", settings.timezone)
+
     logger.info("Sistem %s aktif. Seluruh 16 tabel PostgreSQL & 8 modul siap.", settings.circle_name)
 
 
@@ -239,6 +464,7 @@ def main() -> None:
     app.add_handler(CommandHandler("filterstatus", filter_system.filterstatus_cmd))
     app.add_handler(CommandHandler("badwords", filter_system.badwords_cmd))
     app.add_handler(CommandHandler("addword", filter_system.addword_cmd))
+    app.add_handler(CommandHandler("importwords", filter_system.importwords_cmd))
     app.add_handler(CommandHandler("delword", filter_system.delword_cmd))
     app.add_handler(CommandHandler("wordlist", filter_system.wordlist_cmd))
     app.add_handler(CommandHandler("filterlevel", filter_system.filterlevel_cmd))
@@ -286,10 +512,13 @@ def main() -> None:
     app.add_handler(CommandHandler("starter", roleplay.starter_cmd))
     app.add_handler(CommandHandler("scene", roleplay.scene_cmd))
     app.add_handler(CommandHandler("relationship", roleplay.relationship_cmd))
+    app.add_handler(CommandHandler("startscene", roleplay.startscene_cmd))
+    app.add_handler(CommandHandler("endscene", roleplay.endscene_cmd))
     app.add_handler(CommandHandler("archive", roleplay.archive_cmd))
 
-    # 07. NOTIFICATION SYSTEM (Join / Leave Group Watcher)
+    # 07. NOTIFICATION SYSTEM & VERIFICATION GATE
     app.add_handler(ChatMemberHandler(track_chat_member_updates, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(verification_gate_callback, pattern=r"^vgate:"))
 
     # 09. ADMIN DASHBOARD (Command + Inline Keyboard Callback)
     app.add_handler(CommandHandler("dashboard", dashboard.dashboard_cmd))
@@ -303,15 +532,25 @@ def main() -> None:
     app.add_handler(CommandHandler("time", utility.time_cmd))
     app.add_handler(CommandHandler("backup", utility.backup_cmd))
     app.add_handler(CommandHandler("settings", utility.settings_cmd))
+    app.add_handler(CommandHandler("setconfig", utility.setconfig_cmd))
     app.add_handler(CommandHandler("setrole", utility.setrole_cmd))
 
-    # Auto-Moderation & Forbidden Words Watcher (group=1 agar tidak memblokir command)
+    # Group 1: Auto-Moderation & Forbidden Words Watcher
     app.add_handler(
         MessageHandler(
             filters.ChatType.GROUPS & (~filters.COMMAND) & (filters.TEXT | filters.CAPTION),
             filter_system.monitor_group_messages,
         ),
         group=1,
+    )
+
+    # Group 2: RP Scene Transcript Recorder (aktif hanya jika /startscene dipanggil)
+    app.add_handler(
+        MessageHandler(
+            (~filters.COMMAND) & (filters.TEXT | filters.CAPTION),
+            roleplay.record_rp_scene_message,
+        ),
+        group=2,
     )
 
     # Global Error Handler
