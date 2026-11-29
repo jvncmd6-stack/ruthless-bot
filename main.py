@@ -11,6 +11,30 @@ from telegram.ext import (
 from bot.config import settings
 from bot.database import init_db
 from bot.handlers import member, moderation
+from bot.handlers import filter_system
+
+# ... di dalam main():
+# 03. Forbidden Words Detection Commands
+app.add_handler(CommandHandler("filter", filter_system.filter_toggle_cmd))
+app.add_handler(CommandHandler("filterstatus", filter_system.filterstatus_cmd))
+app.add_handler(CommandHandler("badwords", filter_system.badwords_cmd))
+app.add_handler(CommandHandler("addword", filter_system.addword_cmd))
+app.add_handler(CommandHandler("delword", filter_system.delword_cmd))
+app.add_handler(CommandHandler("wordlist", filter_system.wordlist_cmd))
+app.add_handler(CommandHandler("filterlevel", filter_system.filterlevel_cmd))
+app.add_handler(CommandHandler("filteraction", filter_system.filteraction_cmd))
+app.add_handler(CommandHandler("filterexempt", filter_system.filterexempt_cmd))
+app.add_handler(CommandHandler("filterlogs", filter_system.filterlogs_cmd))
+app.add_handler(CommandHandler("resetfilter", filter_system.resetfilter_cmd))
+
+# Auto-Moderation & Forbidden Words Watcher (group=1 agar tidak memblokir command)
+app.add_handler(
+    MessageHandler(
+        filters.ChatType.GROUPS & (~filters.COMMAND) & (filters.TEXT | filters.CAPTION),
+        filter_system.monitor_group_messages,
+    ),
+    group=1,
+)
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
