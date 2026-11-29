@@ -1,0 +1,349 @@
+import html
+from telegram import Update
+from telegram.ext import ContextTypes
+from bot import database as db
+from bot.config import settings
+from bot.utils.permissions import (
+    get_member_record,
+    log_moderation_action,
+    require_member,
+    resolve_target_member,
+)
+
+
+async def _generate_next_member_code(conn) -> str:
+    last_id = await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM users")
+    next_num = int(last_id) + 1
+    return f"{settings.member_id_prefix}-{next_num:04d}"
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+
+    record = await get_member_record(update.effective_user.id)
+    if record:
+        text = (
+            f"<b>{settings.circle_name} — CENTRAL SYSTEM</b>\n"
+            f"One circle. One standard. No unnecessary noise.\n\n"
+            f"Member ID: <code>{record['member_code']}</code>\n"
+            f"Role: <b>{html.escape(record['role_name'])}</b>\n"
+            f"Status: <b>{record['status']}</b>\n\n"
+            "Gunakan /help untuk melihat seluruh daftar perintah."
+        )
+    else:
+        text = (
+            f"<b>{settings.circle_name} — CENTRAL SYSTEM</b>\n"
+            f"One circle. One standard. No unnecessary noise.\n\n"
+            "Identitas lu belum tercatat di sistem.\n"
+            "Ketik <code>/register [Nama Panggilan]</code> untuk membuat identitas anggota."
+        )
+
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+
+    text = (
+        f"<b>{settings.circle_name} — COMMAND DIRECTORY</b>\n\n"
+        "<b>01. MEMBER MANAGEMENT</b>\n"
+        "/start — Menu utama sistem\n"
+        "/help — Daftar seluruh command\n"
+        "/register [nama] — Registrasi anggota baru\n"
+        "/profile — Lihat profil pribadi\n"
+        "/member — Daftar anggota aktif\n"
+        "/whois [user/ID/kode] — Detail anggota\n"
+        "/setname [nama] — Ubah nama panggilan\n"
+        "/setbio [bio] — Ubah bio anggota\n"
+        "/id — Lihat Telegram ID\n"
+        "/check — Cek status keanggotaan\n"
+        "/leave — Keluar dari circle\n\n"
+        "<b>02. MODERATION & SECURITY</b>\n"
+        "/warn — Beri peringatan\n"
+        "/warnings — Riwayat warning\n"
+        "/unwarn — Hapus warning terakhir\n"
+        "/mute | /unmute — Batasi / buka akses chat\n"
+        "/kick | /ban | /unban — Kontrol akses grup\n"
+        "/purge — Hapus pesan beruntun\n"
+        "/pin — Sematkan pesan\n"
+        "/lock | /unlock — Kunci / buka grup\n"
+        "/slowmode [detik] — Atur jeda pesan\n"
+        "/report [alasan] — Laporkan pelanggaran\n"
+        "/logs — Riwayat moderasi terbaru"
+    )
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or db.POOL is None:
+        return
+
+    tg_user = update.effective_user
+    existing = await get_member_record(tg_user.id)
+    if existing:
+        await update.message.reply_text(
+            f"Lu sudah terdaftar dengan Member ID <code>{existing['member_code']}</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    custom_name = " ".join(context.args).strip() if context.args else ""
+    display_name = (custom_name or tg_user.full_name or tg_user.first_name)[:120]
+
+    async with db.POOL.acquire() as conn:
+        async with conn.transaction():
+            member_code = await _generate_next_member_code(conn)
+            role_name = "Founder" if tg_user.id == settings.owner_id else "Member"
+
+            user_id = await conn.fetchval(
+                """
+                INSERT INTO users (telegram_id, member_code, username, display_name, role_id)
+                VALUES (
+                    $1,
+                    $2,
+                    $3,
+                    $4,
+                    (SELECT id FROM roles WHERE name = $5)
+                )
+                RETURNING id
+                """,
+                tg_user.id,
+                member_code,
+                tg_user.username,
+                display_name,
+                role_name,
+            )
+
+            await conn.execute(
+                "INSERT INTO memberships (user_id, status) VALUES ($1, 'Active')",
+                user_id,
+            )
+
+    await log_moderation_action(
+        context,
+        tg_user,
+        "MEMBER_REGISTERED",
+        target_tg_id=tg_user.id,
+        details=f"ID: {member_code} | Name: {display_name}",
+    )
+
+    await update.message.reply_text(
+        f"<b>[{settings.circle_name} — REGISTRATION COMPLETE]</b>\n"
+        f"Member ID: <code>{member_code}</code>\n"
+        f"Display Name: <b>{html.escape(display_name)}</b>\n"
+        f"Role: <b>{role_name}</b>\n"
+        f"Status: <b>Active</b>",
+        parse_mode="HTML",
+    )
+
+
+async def _format_profile_card(record, warning_count: int) -> str:
+    username_str = f"@{record['username']}" if record["username"] else "-"
+    bio_str = html.escape(record["bio"]) if record["bio"] else "Belum diatur."
+    join_str = record["joined_at"].strftime("%d %b %Y")
+    return (
+        f"<b>[{settings.circle_name} — MEMBER DOSSIER]</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Member ID: <code>{record['member_code']}</code>\n"
+        f"• Display Name: <b>{html.escape(record['display_name'])}</b>\n"
+        f"• Username: {username_str}\n"
+        f"• Role: <b>{html.escape(record['role_name'])}</b>\n"
+        f"• Status: <b>{record['status']}</b>\n"
+        f"• Join Date: {join_str}\n"
+        f"• Activity: {record['message_count']} pesan\n"
+        f"• Active Warnings: {warning_count}/{settings.max_warnings}\n"
+        f"• Bio: <i>{bio_str}</i>"
+    )
+
+
+@require_member
+async def profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or db.POOL is None:
+        return
+
+    member = context.user_data["member"]
+    async with db.POOL.acquire() as conn:
+        warn_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND active = TRUE",
+            member["id"],
+        )
+
+    card = await _format_profile_card(member, int(warn_count or 0))
+    await update.message.reply_text(card, parse_mode="HTML")
+
+
+@require_member
+async def whois_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or db.POOL is None:
+        return
+
+    target = await resolve_target_member(update, context.args)
+    if not target:
+        await update.message.reply_text(
+            f"Target tidak ditemukan. Balas pesan anggota atau ketik:\n"
+            f"<code>/whois @username</code> atau <code>/whois {settings.member_id_prefix}-0001</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    async with db.POOL.acquire() as conn:
+        warn_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND active = TRUE",
+            target["id"],
+        )
+
+    card = await _format_profile_card(target, int(warn_count or 0))
+    await update.message.reply_text(card, parse_mode="HTML")
+
+
+@require_member
+async def member_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or db.POOL is None:
+        return
+
+    async with db.POOL.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT u.member_code, u.display_name, r.name AS role_name, m.status
+            FROM users u
+            LEFT JOIN roles r ON u.role_id = r.id
+            LEFT JOIN memberships m ON m.user_id = u.id
+            WHERE COALESCE(m.status, 'Active') != 'Banned'
+            ORDER BY r.hierarchy_level ASC, u.id ASC
+            LIMIT 50
+            """
+        )
+
+    if not rows:
+        await update.message.reply_text("Belum ada anggota terdaftar.")
+        return
+
+    lines = [f"<b>[{settings.circle_name} — ROSTER ({len(rows)})]</b>\n"]
+    for row in rows:
+        lines.append(
+            f"<code>{row['member_code']}</code> | <b>{html.escape(row['display_name'])}</b> "
+            f"— {row['role_name']} [{row['status']}]"
+        )
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+@require_member
+async def setname_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or db.POOL is None:
+        return
+
+    new_name = " ".join(context.args).strip()
+    if not new_name or len(new_name) > 64:
+        await update.message.reply_text("Format: <code>/setname [Nama Baru Maks 64 Karakter]</code>", parse_mode="HTML")
+        return
+
+    async with db.POOL.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET display_name = $1, username = $2 WHERE telegram_id = $3",
+            new_name,
+            update.effective_user.username,
+            update.effective_user.id,
+        )
+
+    await update.message.reply_text(
+        f"Display name diperbarui menjadi <b>{html.escape(new_name)}</b>.",
+        parse_mode="HTML",
+    )
+
+
+@require_member
+async def setbio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or db.POOL is None:
+        return
+
+    new_bio = " ".join(context.args).strip()
+    if not new_bio or len(new_bio) > 250:
+        await update.message.reply_text("Format: <code>/setbio [Bio Baru Maks 250 Karakter]</code>", parse_mode="HTML")
+        return
+
+    async with db.POOL.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET bio = $1 WHERE telegram_id = $2",
+            new_bio,
+            update.effective_user.id,
+        )
+
+    await update.message.reply_text("Bio anggota berhasil diperbarui.")
+
+
+async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+
+    target_user = (
+        update.message.reply_to_message.from_user
+        if update.message.reply_to_message and update.message.reply_to_message.from_user
+        else update.effective_user
+    )
+    chat_id = update.effective_chat.id if update.effective_chat else "-"
+    await update.message.reply_text(
+        f"User ID: <code>{target_user.id}</code>\nChat ID: <code>{chat_id}</code>",
+        parse_mode="HTML",
+    )
+
+
+async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+
+    record = await get_member_record(update.effective_user.id)
+    if not record:
+        await update.message.reply_text("Status: <b>Unregistered</b>. Ketik /register untuk mendaftar.", parse_mode="HTML")
+        return
+
+    await update.message.reply_text(
+        f"Member ID: <code>{record['member_code']}</code>\n"
+        f"Role: <b>{record['role_name']}</b>\n"
+        f"Membership Status: <b>{record['status']}</b>",
+        parse_mode="HTML",
+    )
+
+
+@require_member
+async def leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or db.POOL is None:
+        return
+
+    tg_user = update.effective_user
+    if tg_user.id == settings.owner_id:
+        await update.message.reply_text("Founder tidak dapat menggunakan /leave.")
+        return
+
+    member = context.user_data["member"]
+    async with db.POOL.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE memberships
+            SET status = 'Inactive', updated_by = $1, updated_at = NOW()
+            WHERE user_id = $2
+            """,
+            tg_user.id,
+            member["id"],
+        )
+
+    await log_moderation_action(
+        context,
+        tg_user,
+        "MEMBER_LEFT",
+        target_tg_id=tg_user.id,
+        details=f"{member['member_code']} keluar dari circle secara sukarela.",
+    )
+
+    await update.message.reply_text(
+        f"[{settings.circle_name}]\nKeanggotaan <code>{member['member_code']}</code> dinonaktifkan.",
+        parse_mode="HTML",
+    )
+
+    try:
+        await context.bot.ban_chat_member(chat_id=settings.main_group_id, user_id=tg_user.id)
+        await context.bot.unban_chat_member(chat_id=settings.main_group_id, user_id=tg_user.id)
+    except Exception:
+        pass
