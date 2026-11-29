@@ -18,10 +18,29 @@ async def _generate_next_member_code(conn) -> str:
     return f"{settings.member_id_prefix}-{next_num:04d}"
 
 
-async def _format_profile_card(record: dict, warning_count: int) -> str:
+async def _fetch_avatar_bytes(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> bytes | None:
+    """Mengambil foto profil Telegram anggota untuk dirender ke Digital Member Card."""
+    try:
+        photos = await context.bot.get_user_profile_photos(user_id=telegram_id, limit=1)
+        if not photos.total_count or not photos.photos:
+            return None
+        largest_photo = photos.photos[0][-1]
+        tg_file = await context.bot.get_file(largest_photo.file_id)
+        data = await tg_file.download_as_bytearray()
+        return bytes(data)
+    except Exception:
+        return None
+
+
+async def _get_character_name(conn, user_db_id: int) -> str | None:
+    return await conn.fetchval("SELECT char_name FROM characters WHERE user_id = $1", user_db_id)
+
+
+async def _format_profile_caption(record: dict, warning_count: int, char_name: str | None) -> str:
     username_str = f"@{record['username']}" if record["username"] else "-"
     bio_str = html.escape(record["bio"]) if record["bio"] else "Belum diatur."
     join_str = record["joined_at"].strftime("%d %b %Y")
+    char_line = f"• RP Persona: <b>{html.escape(char_name)}</b>\n" if char_name else ""
     return (
         f"<b>[{settings.circle_name} — MEMBER DOSSIER]</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -30,33 +49,40 @@ async def _format_profile_card(record: dict, warning_count: int) -> str:
         f"• Username: {username_str}\n"
         f"• Role: <b>{html.escape(record['role_name'])}</b>\n"
         f"• Status: <b>{record['status']}</b>\n"
+        f"{char_line}"
         f"• Join Date: {join_str}\n"
-        f"• Activity: {record['message_count']} pesan\n"
+        f"• Activity: {record['message_count']:,} pesan\n"
         f"• Active Warnings: {warning_count}/{settings.max_warnings}\n"
         f"• Bio: <i>{bio_str}</i>"
     )
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Berfungsi di grup maupun Private Chat (PC) bot untuk akses penuh seluruh panel."""
     if not update.message or not update.effective_user:
         return
 
     record = await get_member_record(update.effective_user.id)
     if record:
+        is_staff = update.effective_user.id == settings.owner_id or (record["hierarchy_level"] or 6) <= 5
+        staff_hint = "\n• <code>/dashboard</code> — Buka Control Panel &amp; Pengaturan Sistem di PC ini" if is_staff else ""
         text = (
             f"<b>{settings.circle_name} — CENTRAL SYSTEM</b>\n"
             f"One circle. One standard. No unnecessary noise.\n\n"
             f"Member ID: <code>{record['member_code']}</code>\n"
             f"Role: <b>{html.escape(record['role_name'])}</b>\n"
             f"Status: <b>{record['status']}</b>\n\n"
-            "Gunakan /help untuk melihat seluruh daftar perintah."
+            f"<b>Quick Access:</b>\n"
+            f"• <code>/profile</code> — Dossier &amp; Premium Member Card\n"
+            f"• <code>/help</code> — Direktori lengkap seluruh command"
+            f"{staff_hint}"
         )
     else:
         text = (
             f"<b>{settings.circle_name} — CENTRAL SYSTEM</b>\n"
             f"One circle. One standard. No unnecessary noise.\n\n"
             "Identitas lu belum tercatat di sistem.\n"
-            "Ketik <code>/register [Nama Panggilan]</code> untuk membuat identitas anggota."
+            "Ketik <code>/register [Nama Panggilan]</code> untuk membuat identitas dan Digital Member Card."
         )
 
     await update.message.reply_text(text, parse_mode="HTML")
@@ -67,35 +93,35 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     text = (
-        f"<b>{settings.circle_name} — COMMAND DIRECTORY</b>\n\n"
+        f"<b>{settings.circle_name} — MASTER COMMAND DIRECTORY</b>\n\n"
         "<b>01. MEMBER MANAGEMENT</b>\n"
-        "/start — Menu utama sistem\n"
-        "/help — Daftar seluruh command\n"
-        "/register [nama] — Registrasi anggota baru\n"
-        "/profile — Profil & kartu identitas digital\n"
-        "/card [user/ID/kode] — Cetak kartu identitas\n"
-        "/member — Daftar anggota aktif\n"
-        "/whois [user/ID/kode] — Detail anggota\n"
-        "/setname [nama] — Ubah nama panggilan\n"
-        "/setbio [bio] — Ubah bio anggota\n"
-        "/id — Lihat Telegram ID\n"
-        "/check — Cek status keanggotaan\n"
-        "/leave — Keluar dari circle\n\n"
+        "/start | /help | /register [nama]\n"
+        "/profile | /card [target] | /member | /whois [target]\n"
+        "/setname [nama] | /setbio [bio] | /id | /check | /leave\n\n"
         "<b>02. ADMIN &amp; MODERATION</b>\n"
-        "/warn | /warnings | /unwarn\n"
-        "/mute | /unmute | /kick | /ban | /unban\n"
-        "/purge | /pin | /lock | /unlock | /slowmode\n"
-        "/report | /logs\n\n"
+        "/warn | /warnings | /unwarn | /mute | /unmute\n"
+        "/kick | /ban | /unban | /purge | /pin\n"
+        "/lock | /unlock | /slowmode | /report | /logs\n\n"
         "<b>03. FORBIDDEN WORDS FILTER</b>\n"
-        "/filter | /filterstatus | /badwords\n"
-        "/addword | /delword | /wordlist\n"
-        "/filterlevel | /filteraction | /filterexempt\n"
-        "/filterlogs | /resetfilter\n\n"
+        "/filter | /filterstatus | /badwords | /importwords\n"
+        "/addword | /delword | /wordlist | /filterlevel\n"
+        "/filteraction | /filterexempt | /filterlogs | /resetfilter\n\n"
         "<b>04. CIRCLE MANAGEMENT</b>\n"
-        "/rules | /announcement | /broadcast\n"
-        "/event | /events | /attendance\n"
-        "/inactive | /activity | /staff\n"
-        "/suggest | /complaint"
+        "/rules | /setrules | /announcement | /broadcast\n"
+        "/event | /events | /attendance | /inactive\n"
+        "/activity | /staff | /suggest | /complaint\n\n"
+        "<b>05. SOCIAL &amp; INTERACTION</b>\n"
+        "/daily | /question | /truth | /dare | /poll | /vote\n"
+        "/confess | /quote | /ship | /roast | /rank | /top\n\n"
+        "<b>06. ROLEPLAY SYSTEM</b>\n"
+        "/character | /mycharacter | /claim | /unclaim | /claims\n"
+        "/plot | /looking | /starter | /scene | /relationship\n"
+        "/startscene | /endscene | /archive\n\n"
+        "<b>09 &amp; 10. PC CONTROL PANEL &amp; SYSTEM</b>\n"
+        "/dashboard — Panel Kontrol Interaktif (Bisa via PC Bot)\n"
+        "/setconfig [key] [val] — Ubah pengaturan langsung di PC\n"
+        "/setrole [target] [role] — Atur jabatan anggota\n"
+        "/ping | /status | /serverinfo | /botinfo | /time | /backup | /settings"
     )
     await update.message.reply_text(text, parse_mode="HTML")
 
@@ -162,7 +188,8 @@ async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"Status: <b>Active</b>"
     )
     if new_record:
-        card_image = generate_member_card(dict(new_record))
+        avatar_bytes = await _fetch_avatar_bytes(context, tg_user.id)
+        card_image = generate_member_card(dict(new_record), avatar_bytes=avatar_bytes)
         await update.message.reply_photo(photo=card_image, caption=caption, parse_mode="HTML")
     else:
         await update.message.reply_text(caption, parse_mode="HTML")
@@ -179,24 +206,32 @@ async def profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND active = TRUE",
             member["id"],
         )
+        char_name = await _get_character_name(conn, member["id"])
 
-    caption = await _format_profile_card(member, int(warn_count or 0))
-    card_image = generate_member_card(member)
+    avatar_bytes = await _fetch_avatar_bytes(context, member["telegram_id"])
+    caption = await _format_profile_caption(member, int(warn_count or 0), char_name)
+    card_image = generate_member_card(member, avatar_bytes=avatar_bytes, character_name=char_name)
     await update.message.reply_photo(photo=card_image, caption=caption, parse_mode="HTML")
 
 
 @require_member
 async def card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    if not update.message or db.POOL is None:
         return
 
     target = await resolve_target_member(update, context.args) or context.user_data["member"]
-    card_image = generate_member_card(dict(target))
+    target_dict = dict(target)
+
+    async with db.POOL.acquire() as conn:
+        char_name = await _get_character_name(conn, target_dict["id"])
+
+    avatar_bytes = await _fetch_avatar_bytes(context, target_dict["telegram_id"])
+    card_image = generate_member_card(target_dict, avatar_bytes=avatar_bytes, character_name=char_name)
     await update.message.reply_photo(
         photo=card_image,
         caption=(
-            f"<b>[{settings.circle_name} — DIGITAL IDENTITY]</b>\n"
-            f"ID: <code>{target['member_code']}</code> | Role: <b>{html.escape(target['role_name'])}</b>"
+            f"<b>[{settings.circle_name} — DIGITAL CREDENTIAL]</b>\n"
+            f"ID: <code>{target_dict['member_code']}</code> | Role: <b>{html.escape(target_dict['role_name'])}</b>"
         ),
         parse_mode="HTML",
     )
@@ -216,14 +251,16 @@ async def whois_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    target_dict = dict(target)
     async with db.POOL.acquire() as conn:
         warn_count = await conn.fetchval(
             "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND active = TRUE",
-            target["id"],
+            target_dict["id"],
         )
+        char_name = await _get_character_name(conn, target_dict["id"])
 
-    card = await _format_profile_card(dict(target), int(warn_count or 0))
-    await update.message.reply_text(card, parse_mode="HTML")
+    caption = await _format_profile_caption(target_dict, int(warn_count or 0), char_name)
+    await update.message.reply_text(caption, parse_mode="HTML")
 
 
 @require_member
@@ -305,7 +342,7 @@ async def setbio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             update.effective_user.id,
         )
 
-    await update.message.reply_text("Bio anggota berhasil diperbarui.")
+    await update.message.reply_text("Bio anggota berhasil diperbarui (otomatis tampil di Digital Card).")
 
 
 async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
