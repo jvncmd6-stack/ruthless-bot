@@ -7,6 +7,7 @@ from telegram import ChatPermissions, Update
 from telegram.ext import ContextTypes
 from bot import database as db
 from bot.config import settings
+from bot.handlers.dashboard import get_dynamic_setting, set_dynamic_setting
 from bot.utils.permissions import (
     ROLE_LEVELS,
     get_member_record,
@@ -16,7 +17,7 @@ from bot.utils.permissions import (
 
 # Buffer in-memory untuk Anti-Flood & Anti-Repeated Messages (per user_id)
 _USER_MSG_TIMESTAMPS: dict[int, deque[float]] = defaultdict(deque)
-_USER_LAST_TEXT: dict[int, tuple[str, int]] = {}  # user_id -> (normalized_text, repeat_count)
+_USER_LAST_TEXT: dict[int, tuple[str, int]] = {}
 
 # Mapping leetspeak & karakter substitusi umum Bahasa Indonesia / Inggris
 _LEET_MAP = str.maketrans({
@@ -39,38 +40,20 @@ _LEET_MAP = str.maketrans({
     "_": "",
 })
 
-_URL_PATTERN = re.compile(r"(https?://|t\.me/|www\.|[a-zA-Z0-9-]+\.(com|net|org|id|xyz|io|me|gg))", re.IGNORECASE)
+_URL_PATTERN = re.compile(
+    r"(https?://|t\.me/|www\.|[a-zA-Z0-9-]+\.(com|net|org|id|xyz|io|me|gg))",
+    re.IGNORECASE,
+)
 
 
 def _normalize_text(text: str) -> str:
-    """Menyamakan huruf kecil, mengganti leetspeak, dan menyatukan huruf yang dipisah spasi tunggal."""
     lowered = text.lower().translate(_LEET_MAP)
-    # Gabungkan pola spasi per huruf seperti "a n j i n g" -> "anjing"
     collapsed_spaces = re.sub(r"(?<=\b[a-z])\s+(?=[a-z]\b)", "", lowered)
-    # Hapus simbol non-alfanumerik kecuali spasi
     cleaned = re.sub(r"[^a-z0-9\s]", " ", collapsed_spaces)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-async def _get_bot_setting(conn, key: str, default: str) -> str:
-    val = await conn.fetchval("SELECT value FROM bot_settings WHERE key = $1", key)
-    return val if val is not None else default
-
-
-async def _set_bot_setting(conn, key: str, value: str) -> None:
-    await conn.execute(
-        """
-        INSERT INTO bot_settings (key, value, updated_at)
-        VALUES ($1, $2, NOW())
-        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-        """,
-        key,
-        value,
-    )
-
-
 async def _is_exempted(conn, tg_user_id: int, role_name: str, text_norm: str) -> bool:
-    """Mengecek pengecualian berdasarkan role, user ID, atau frasa yang dikecualikan."""
     if tg_user_id == settings.owner_id:
         return True
 
@@ -97,27 +80,23 @@ async def _apply_escalation(
     matched_word: str,
     is_directed: bool,
 ) -> None:
-    """Menerapkan aksi Level 1-4 dan eskalasi threshold peringatan otomatis."""
     if not update.message or not update.effective_chat or not update.effective_user:
         return
 
     tg_user = update.effective_user
     chat_id = update.effective_chat.id
 
-    auto_delete = (await _get_bot_setting(conn, "filter_auto_delete", "on")) == "on"
-    notify_admin = (await _get_bot_setting(conn, "filter_notify_admin", "on")) == "on"
+    auto_delete = (await get_dynamic_setting(conn, "filter_auto_delete")) == "on"
+    notify_admin = (await get_dynamic_setting(conn, "filter_notify_admin")) == "on"
 
-    # Naikkan level jika kata kasar ditujukan langsung ke anggota lain (Rule #6)
     effective_level = min(4, level + 1) if (is_directed and level < 4) else level
 
-    # Hapus pesan untuk Level >= 2 jika auto_delete aktif
     if effective_level >= 2 and auto_delete:
         try:
             await update.message.delete()
         except Exception:
             pass
 
-    # Hitung pelanggaran aktif saat ini
     active_warns = int(
         await conn.fetchval(
             "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND active = TRUE",
@@ -126,7 +105,6 @@ async def _apply_escalation(
         or 0
     )
 
-    # Level 1 (atau Level 2 non-directed pertama kali): Verbal Reminder tanpa warning DB
     if effective_level == 1:
         await log_moderation_action(
             context,
@@ -148,7 +126,6 @@ async def _apply_escalation(
         )
         return
 
-    # Level 2, 3, 4: Catat Warning ke database
     reason = f"[Auto-Filter L{effective_level}] {category} ({matched_word})"
     await conn.execute(
         """
@@ -166,7 +143,6 @@ async def _apply_escalation(
     remaining = max(0, settings.max_warnings - new_warns)
     action_label = "Warning Issued"
 
-    # Level 4 (Critical) atau mencapai threshold (MAX_WARNINGS - 1) -> Temporary Mute
     if effective_level == 4 or (new_warns == settings.max_warnings - 1 and settings.max_warnings > 1):
         until = datetime.now(timezone.utc) + timedelta(minutes=settings.default_mute_minutes)
         try:
@@ -210,7 +186,7 @@ async def _apply_escalation(
 
 
 async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Middleware pemantau setiap pesan grup untuk activity counter, anti-flood, anti-link, dan forbidden words."""
+    """Middleware pemantau pesan grup untuk activity counter, anti-flood, anti-link, dan forbidden words."""
     if not update.message or not update.effective_chat or not update.effective_user:
         return
     if update.effective_chat.type == "private" or update.effective_user.is_bot:
@@ -225,7 +201,6 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
     member_record = await get_member_record(tg_user.id)
 
     async with db.POOL.acquire() as conn:
-        # Update statistik pesan anggota terdaftar
         if member_record:
             await conn.execute(
                 "UPDATE users SET message_count = message_count + 1, username = $1 WHERE id = $2",
@@ -237,7 +212,7 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
         role_lvl = 1 if tg_user.id == settings.owner_id else ROLE_LEVELS.get(role_name, 6)
         is_staff = role_lvl <= 5
 
-        # 1. ANTI-FLOOD (menggunakan ANTI_FLOOD_LIMIT & ANTI_FLOOD_WINDOW_SEC dari Railway Variables)
+        # 1. ANTI-FLOOD
         if not is_staff:
             now = time.monotonic()
             dq = _USER_MSG_TIMESTAMPS[tg_user.id]
@@ -281,7 +256,7 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
             return
 
         # 2. ANTI-LINK
-        anti_link = (await _get_bot_setting(conn, "anti_link", "on")) == "on"
+        anti_link = (await get_dynamic_setting(conn, "anti_link")) == "on"
         if anti_link and not is_staff and _URL_PATTERN.search(raw_text):
             try:
                 await update.message.delete()
@@ -320,15 +295,15 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
             else:
                 _USER_LAST_TEXT[tg_user.id] = (norm_text, 1)
 
-        # 4. FORBIDDEN WORDS DETECTION SYSTEM
-        filter_enabled = (await _get_bot_setting(conn, "filter_enabled", "on")) == "on"
+        # 4. FORBIDDEN WORDS DETECTION
+        filter_enabled = (await get_dynamic_setting(conn, "filter_enabled")) == "on"
         if not filter_enabled or not member_record:
             return
 
         if await _is_exempted(conn, tg_user.id, role_name, norm_text):
             return
 
-        min_sensitivity = int(await _get_bot_setting(conn, "filter_min_level", "1"))
+        min_sensitivity = int(await get_dynamic_setting(conn, "filter_min_level"))
         badwords = await conn.fetch(
             """
             SELECT fw.word, fw.level, COALESCE(fc.name, 'General Violation') AS category
@@ -343,13 +318,11 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
         if not badwords:
             return
 
-        # Deteksi apakah pesan ditujukan kepada anggota lain (reply atau mention)
         is_directed = bool(
             (update.message.reply_to_message and update.message.reply_to_message.from_user)
             or ("@" in raw_text)
         )
 
-        # Cek kecocokan batas kata penuh (\b...\b) agar tidak false-positive pada kata normal
         for row in badwords:
             target_word = _normalize_text(row["word"])
             if not target_word:
@@ -370,7 +343,7 @@ async def monitor_group_messages(update: Update, context: ContextTypes.DEFAULT_T
 
 
 # ==============================================================================
-# 3.2 AUTOMATIC DETECTION COMMANDS
+# 3.2 AUTOMATIC DETECTION COMMANDS + BULK IMPORT (/importwords)
 # ==============================================================================
 
 
@@ -385,7 +358,7 @@ async def filter_toggle_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     async with db.POOL.acquire() as conn:
-        await _set_bot_setting(conn, "filter_enabled", arg)
+        await set_dynamic_setting(conn, "filter_enabled", arg)
 
     await log_moderation_action(context, update.effective_user, "FILTER_TOGGLE", details=f"Status: {arg.upper()}")
     await update.message.reply_text(
@@ -400,10 +373,10 @@ async def filterstatus_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     async with db.POOL.acquire() as conn:
-        enabled = await _get_bot_setting(conn, "filter_enabled", "on")
-        min_lvl = await _get_bot_setting(conn, "filter_min_level", "1")
-        auto_del = await _get_bot_setting(conn, "filter_auto_delete", "on")
-        anti_link = await _get_bot_setting(conn, "anti_link", "on")
+        enabled = await get_dynamic_setting(conn, "filter_enabled")
+        min_lvl = await get_dynamic_setting(conn, "filter_min_level")
+        auto_del = await get_dynamic_setting(conn, "filter_auto_delete")
+        anti_link = await get_dynamic_setting(conn, "anti_link")
         word_total = await conn.fetchval("SELECT COUNT(*) FROM forbidden_words")
         exempt_total = await conn.fetchval("SELECT COUNT(*) FROM filter_exemptions")
 
@@ -438,7 +411,10 @@ async def badwords_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
 
     if not rows:
-        await update.message.reply_text("Daftar kata terlarang masih kosong. Gunakan <code>/addword</code>.", parse_mode="HTML")
+        await update.message.reply_text(
+            "Daftar kata terlarang masih kosong. Gunakan <code>/addword</code> atau <code>/importwords</code>.",
+            parse_mode="HTML",
+        )
         return
 
     lines = [f"<b>[{settings.circle_name} — FORBIDDEN WORDS ({len(rows)})]</b>\n"]
@@ -450,7 +426,6 @@ async def badwords_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 @require_role("Administrator")
 async def addword_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /addword <kata> [level 1-4] [kategori]"""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -504,6 +479,101 @@ async def addword_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
     await update.message.reply_text(
         f"Kata <code>{html.escape(word)}</code> ditambahkan (Level <b>{level}</b> — {html.escape(category_name)}).",
+        parse_mode="HTML",
+    )
+
+
+@require_role("Administrator")
+async def importwords_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Impor massal kata terlarang di PC bot via:
+    1. Reply file .txt berisi daftar baris: kata|level|kategori (atau cukup kata per baris)
+    2. Teks multi-baris langsung setelah /importwords
+    """
+    if not update.message or not update.effective_user or db.POOL is None:
+        return
+
+    raw_lines: list[str] = []
+
+    # Cek jika membalas dokumen .txt
+    if (
+        update.message.reply_to_message
+        and update.message.reply_to_message.document
+    ):
+        doc = update.message.reply_to_message.document
+        if doc.file_size and doc.file_size > 512_000:
+            await update.message.reply_text("Ukuran file maksimal 500 KB.")
+            return
+        tg_file = await context.bot.get_file(doc.file_id)
+        file_bytes = await tg_file.download_as_bytearray()
+        raw_lines = file_bytes.decode("utf-8", errors="ignore").splitlines()
+    else:
+        full_text = update.message.text or ""
+        parts = full_text.split(None, 1)
+        if len(parts) > 1:
+            raw_lines = parts[1].splitlines()
+
+    if not raw_lines:
+        await update.message.reply_text(
+            "<b>Format Impor Massal (Bisa via PC Bot):</b>\n"
+            "1. Balas file <code>.txt</code> dengan perintah <code>/importwords</code>, atau\n"
+            "2. Kirim teks multi-baris:\n"
+            "<code>/importwords\n"
+            "kata1|2|Profanity\n"
+            "kata2|3|Harassment\n"
+            "kata3</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    imported_count = 0
+    async with db.POOL.acquire() as conn:
+        async with conn.transaction():
+            for line in raw_lines:
+                clean = line.strip()
+                if not clean or clean.startswith("#"):
+                    continue
+
+                cols = [c.strip() for c in clean.split("|")]
+                word = cols[0].lower()
+                if not word or len(word) > 120:
+                    continue
+
+                level = int(cols[1]) if (len(cols) >= 2 and cols[1].isdigit()) else 2
+                level = max(1, min(4, level))
+                cat_name = cols[2] if (len(cols) >= 3 and cols[2]) else "Profanity"
+
+                cat_id = await conn.fetchval(
+                    """
+                    INSERT INTO filter_categories (name, default_level)
+                    VALUES ($1, $2)
+                    ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+                    RETURNING id
+                    """,
+                    cat_name,
+                    level,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO forbidden_words (word, category_id, level, created_by)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (word) DO UPDATE SET level = EXCLUDED.level, category_id = EXCLUDED.category_id
+                    """,
+                    word,
+                    cat_id,
+                    level,
+                    update.effective_user.id,
+                )
+                imported_count += 1
+
+    await log_moderation_action(
+        context,
+        update.effective_user,
+        "BULK_IMPORT_BADWORDS",
+        details=f"Berhasil mengimpor {imported_count} kata terlarang.",
+    )
+    await update.message.reply_text(
+        f"Impor selesai: <b>{imported_count}</b> kata terlarang berhasil disimpan ke PostgreSQL.",
         parse_mode="HTML",
     )
 
@@ -571,7 +641,7 @@ async def filterlevel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     lvl = context.args[0]
     async with db.POOL.acquire() as conn:
-        await _set_bot_setting(conn, "filter_min_level", lvl)
+        await set_dynamic_setting(conn, "filter_min_level", lvl)
 
     await log_moderation_action(context, update.effective_user, "FILTER_SENSITIVITY", details=f"Min Level: {lvl}")
     await update.message.reply_text(f"Sensitivitas minimum filter diatur ke <b>Level {lvl}</b>.", parse_mode="HTML")
@@ -579,7 +649,6 @@ async def filterlevel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 @require_role("Administrator")
 async def filteraction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /filteraction <delete|notify|antilink> <on|off>"""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -599,7 +668,7 @@ async def filteraction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     }
 
     async with db.POOL.acquire() as conn:
-        await _set_bot_setting(conn, key_map[target], state)
+        await set_dynamic_setting(conn, key_map[target], state)
 
     await log_moderation_action(context, update.effective_user, "FILTER_ACTION_CFG", details=f"{target} -> {state}")
     await update.message.reply_text(
@@ -610,7 +679,6 @@ async def filteraction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 @require_role("Administrator")
 async def filterexempt_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Format: /filterexempt <add|del> <user|role|word> <nilai>"""
     if not update.message or not update.effective_user or db.POOL is None:
         return
 
@@ -684,11 +752,11 @@ async def resetfilter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     async with db.POOL.acquire() as conn:
-        await _set_bot_setting(conn, "filter_enabled", "on")
-        await _set_bot_setting(conn, "filter_min_level", "1")
-        await _set_bot_setting(conn, "filter_auto_delete", "on")
-        await _set_bot_setting(conn, "filter_notify_admin", "on")
-        await _set_bot_setting(conn, "anti_link", "on")
+        await set_dynamic_setting(conn, "filter_enabled", "on")
+        await set_dynamic_setting(conn, "filter_min_level", "1")
+        await set_dynamic_setting(conn, "filter_auto_delete", "on")
+        await set_dynamic_setting(conn, "filter_notify_admin", "on")
+        await set_dynamic_setting(conn, "anti_link", "on")
 
     await log_moderation_action(context, update.effective_user, "FILTER_RESET", details="Konfigurasi filter dikembalikan ke default.")
     await update.message.reply_text("Konfigurasi sistem filter berhasil di-reset ke pengaturan standar.")
